@@ -1,3 +1,4 @@
+import collections
 import http.client
 import json
 import os
@@ -166,6 +167,191 @@ class BridgeTestBase(unittest.TestCase):
             bridge.key_verified[TEST_HDR] = True
             bridge.active_hdr = TEST_HDR
         return bridge
+
+
+def decode_txraw(bridge, cmd: str):
+    """Decrypt a `txraw <hex> 3` register write back to (reg, val, op) and check its checksum."""
+    assert cmd.startswith("txraw "), cmd
+    raw = bytes.fromhex(cmd.split()[1])
+    k = bridge.sessions[bridge.active_hdr]
+    assert len(raw) == 12 and raw[0] == 0x01 and raw[1] == 0x00
+    assert raw[2:4].hex() == bridge.active_hdr
+    x = 0
+    for v in raw[4:12]:
+        x ^= v
+    assert x == bridge.chk12[bridge.active_hdr], "frame checksum must match the session chk12"
+    plain = {i: raw[i] ^ k[i] for i in range(4, 11)}
+    assert plain[4] == 10 and plain[9] == 1
+    return (plain[6] << 8) | plain[7], plain[10], plain[5]
+
+
+class TestSettingsWatchdog(BridgeTestBase):
+    """Battery changes reset the flap's clock and curfew; the bridge must notice and put them back."""
+
+    ACK = "HUB rssi=-65 txcmd-ack 02360c00"
+
+    def make(self, **cfg):
+        extra = {"enforce_curfew": True}
+        extra.update(cfg)
+        bridge = self.make_bridge(extra_cfg=extra)
+        # chk12 consistent with TEST_KEY: XOR(plain[4..11]) == 0x2c for the flap's 12-byte frames
+        c = 0x2C
+        for i in (4, 5, 6, 7, 8, 9, 10, 11):
+            c ^= TEST_KEY[i]
+        bridge.chk12[TEST_HDR] = c
+        return bridge
+
+    def drain(self, bridge, t0=1_000_000.0):
+        """Run the write pump, acking each write as the flap would. Returns [(reg, val)]."""
+        writes, t = [], t0
+        for _ in range(40):
+            before = len(bridge.sent_udp)
+            bridge.pump_writes(t)
+            if len(bridge.sent_udp) > before:
+                reg, val, op = decode_txraw(bridge, bridge.sent_udp[-1])
+                self.assertEqual(op, 0x02)
+                writes.append((reg, val))
+                bridge.handle_stat_line(self.ACK)
+            t += 2.0
+            if not bridge.write_queue and not bridge.write_in_flight:
+                break
+        return writes
+
+    def battery(self, bridge, adc, hr, mn):
+        raw = encrypt_frame(TEST_HDR, make_14b_battery(adc, hr, mn), TEST_KEY)
+        bridge.handle_stat_line(stat_line(raw))
+
+    def curfew(self, bridge, st, fh, fm, th, tm):
+        raw = encrypt_frame(TEST_HDR, make_17b_curfew(st, fh, fm, th, tm), TEST_KEY)
+        bridge.handle_stat_line(stat_line(raw))
+
+    def test_offset_wraps_midnight(self):
+        self.assertEqual(sb.SureFlapBridge._offset_min("23:00", "20:08"), 172)
+        self.assertEqual(sb.SureFlapBridge._offset_min("00:02", "23:58"), 4)
+        self.assertEqual(sb.SureFlapBridge._offset_min("23:58", "00:02"), -4)
+
+    def test_battery_change_resyncs_clock_and_curfew(self):
+        bridge = self.make()
+        with patch("time.strftime", return_value="08:30:00"):
+            self.battery(bridge, 110, 8, 30)     # old batteries, clock right
+            self.assertEqual(bridge.write_queue, collections.deque())
+            self.battery(bridge, 174, 12, 1)     # new batteries: +64 adc, clock reset to 12:01
+        with patch("time.localtime", return_value=time.struct_time((2026, 11, 30, 8, 31, 0, 0, 334, 0))):
+            writes = self.drain(bridge)
+        self.assertEqual(writes, [(34, 8), (35, 31), (520, 18), (521, 30), (522, 6), (523, 0), (519, 2)])
+
+    def test_drifted_clock_is_fixed_and_confirmed(self):
+        bridge = self.make(enforce_curfew=False)
+        with patch("time.strftime", return_value="20:08:29"):
+            self.battery(bridge, 174, 23, 0)     # flap 3 h fast
+        self.assertEqual(bridge.state["clock_offset_min"], 172)
+        with patch("time.localtime", return_value=time.struct_time((2026, 12, 2, 20, 9, 0, 2, 336, 0))):
+            self.assertEqual(self.drain(bridge), [(34, 20), (35, 9)])
+        self.assertEqual(bridge.repair["clock"]["attempts"], 1)
+        with patch("time.strftime", return_value="21:00:10"):
+            self.battery(bridge, 174, 21, 0)     # next hourly report agrees
+        self.assertEqual(bridge.repair["clock"]["attempts"], 0)
+        with patch("time.strftime", return_value="22:03:00"):
+            self.battery(bridge, 174, 22, 0)     # 3 min out: within tolerance, nothing sent
+        self.assertFalse(bridge.write_queue)
+
+    def test_wrong_curfew_is_reprogrammed_only_when_enforced(self):
+        bridge = self.make(enforce_curfew=False)
+        self.curfew(bridge, 2, 12, 1, 12, 0)
+        self.assertFalse(bridge.write_queue)
+
+        bridge = self.make()
+        self.curfew(bridge, 2, 12, 1, 12, 0)
+        self.assertEqual(self.drain(bridge), [(520, 18), (521, 30), (522, 6), (523, 0), (519, 2)])
+        self.curfew(bridge, 2, 18, 30, 6, 0)     # flap reports the schedule back
+        self.assertEqual(bridge.repair["curfew"]["attempts"], 0)
+        self.assertEqual(bridge.settings_problems, {})
+
+    def test_gives_up_after_max_attempts_and_alerts_once(self):
+        bridge = self.make(repair_retry_sec=0)
+        for i in range(3):
+            self.curfew(bridge, 2, 12, 1 + i, 12, 0)  # distinct frames (identical ones are deduped for 5 s)
+            self.drain(bridge)
+        self.assertEqual(bridge.repair["curfew"]["attempts"], 3)
+        bridge.sent_udp.clear()
+        bridge.ha_post.reset_mock()
+        self.curfew(bridge, 2, 12, 9, 12, 0)
+        self.curfew(bridge, 2, 12, 8, 12, 0)
+        self.assertFalse(bridge.write_queue)
+        self.assertIn("curfew", bridge.settings_problems)
+        notes = [c for c in bridge.ha_post.call_args_list if c.args[0].endswith("persistent_notification/create")]
+        self.assertEqual(len(notes), 1)
+        # Manual resync button clears the limit; a good report dismisses the alert
+        bridge.resync_settings("button", force=True)
+        self.assertTrue(bridge.write_queue)
+        self.drain(bridge)
+        self.curfew(bridge, 2, 18, 30, 6, 0)
+        self.assertEqual(bridge.settings_problems, {})
+        self.assertTrue(any(c.args[0].endswith("persistent_notification/dismiss") for c in bridge.ha_post.call_args_list))
+
+    def test_retry_spacing(self):
+        bridge = self.make()
+        self.curfew(bridge, 2, 12, 1, 12, 0)
+        self.drain(bridge)
+        self.curfew(bridge, 2, 12, 2, 12, 0)     # still wrong, but within the retry window
+        self.assertFalse(bridge.write_queue)
+        self.assertEqual(bridge.repair["curfew"]["attempts"], 1)
+
+    def test_unacked_write_is_resent_then_dropped(self):
+        bridge = self.make()
+        bridge._queue_curfew_program()
+        bridge.pump_writes(0.0)
+        bridge.pump_writes(10.0)                 # still waiting
+        self.assertEqual(len(bridge.sent_udp), 1)
+        bridge.pump_writes(31.0)
+        bridge.pump_writes(62.0)
+        self.assertEqual(len(bridge.sent_udp), 3)
+        self.assertEqual(len(set(bridge.sent_udp)), 1)
+        bridge.pump_writes(93.0)                 # 3 tries: dropped, next write goes out
+        bridge.pump_writes(94.0)
+        self.assertEqual(decode_txraw(bridge, bridge.sent_udp[-1])[:2], (521, 30))
+
+    def test_no_writes_until_key_verified(self):
+        bridge = self.make()
+        bridge.key_verified[TEST_HDR] = False
+        self.curfew(bridge, 2, 12, 1, 12, 0)
+        self.assertFalse(bridge.write_queue)
+        self.assertEqual(bridge.repair["curfew"]["attempts"], 0)
+
+    def test_writes_wait_for_pending_lock_command(self):
+        bridge = self.make()
+        bridge._set_lock_from_ha("Curfew")
+        bridge._queue_curfew_program()
+        bridge.pump_writes(0.0)
+        self.assertEqual(bridge.sent_udp, ["setlock 4"])
+
+    def test_daily_clock_sync_once_per_day(self):
+        bridge = self.make()
+        day1_early = time.mktime((2026, 12, 3, 3, 0, 0, 0, 0, -1))
+        day1_late = time.mktime((2026, 12, 3, 3, 35, 0, 0, 0, -1))
+        bridge.check_daily_clock_sync(day1_early)
+        self.assertFalse(bridge.write_queue)
+        bridge.check_daily_clock_sync(day1_late)
+        bridge.check_daily_clock_sync(day1_late + 600)
+        self.assertEqual([c for c, _ in bridge.write_queue], ["@clock_hour", "@clock_min"])
+
+    def test_clock_write_avoids_hour_rollover(self):
+        bridge = self.make()
+        bridge._queue_clock_sync()
+        with patch("time.localtime", return_value=time.struct_time((2026, 12, 2, 20, 59, 30, 2, 336, 0))):
+            bridge.pump_writes(0.0)
+        self.assertEqual(bridge.sent_udp, [])
+
+    def test_discovery_adds_settings_entities_and_resync_button(self):
+        bridge = self.make()
+        published = []
+        bridge.mqtt_client = MagicMock()
+        bridge.mqtt_client.publish.side_effect = lambda topic, data, qos=1, retain=True: published.append(topic)
+        bridge._publish_mqtt_discovery()
+        for t in ("homeassistant/binary_sensor/sureflap_settings_problem/config",
+                  "homeassistant/sensor/sureflap_clock_offset/config",
+                  "homeassistant/button/sureflap_resync/config"):
+            self.assertIn(t, published)
 
 
 class TestKeystreamAutoLearning(BridgeTestBase):
@@ -585,8 +771,8 @@ class TestMqttAndConfig(BridgeTestBase):
 
         bridge._publish_mqtt_discovery()
         topics = {t for t, _, _ in published}
-        # 5 core entities + 2 per pet (sensor + flip button) = 9 total
-        self.assertEqual(len(published), 9)
+        # 5 core entities + 3 settings entities + 2 per pet (sensor + flip button) = 12 total
+        self.assertEqual(len(published), 12)
         self.assertIn("homeassistant/select/sureflap_lock_mode/config", topics)
         self.assertIn("homeassistant/sensor/sureflap_pet_luna/config", topics)
         self.assertIn("homeassistant/button/sureflap_flip_milo/config", topics)

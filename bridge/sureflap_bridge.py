@@ -17,11 +17,15 @@ Responsibilities:
   4. Publishes sensors/events to Home Assistant and watches `input_select.catflap_lock_mode`
      to forward two-way lock changes to the ESP32 over UDP.
   5. Optional built-in HTTP OTA server (disabled by default; enable in config.json).
+  6. Settings watchdog: keeps the flap's clock in sync (daily, and whenever it drifts) and,
+     with `enforce_curfew`, re-programs the onboard curfew whenever the flap reports a
+     different schedule, e.g. after a battery change resets it to 12:01 -> 12:00.
 
 Python 3.9+ stdlib only (optional `paho-mqtt` for MQTT Auto-Discovery).
 """
 
 import argparse
+import collections
 import html
 import http.server
 import json
@@ -85,6 +89,21 @@ class SureFlapBridge:
         cf = cfg.get("curfew_fallback", {})
         self.fallback_lock = cf.get("lock_time", "18:30")
         self.fallback_unlock = cf.get("unlock_time", "06:00")
+
+        # Settings watchdog (clock + onboard curfew). The bridge is the source of truth: the
+        # flap forgets both when its batteries come out, and nothing else puts them back.
+        self.keep_clock_synced: bool = bool(cfg.get("keep_clock_synced", True))
+        self.enforce_curfew: bool = bool(cfg.get("enforce_curfew", False))
+        self.clock_tolerance_min: int = int(cfg.get("clock_tolerance_min", 5))
+        self.daily_clock_sync: str = str(cfg.get("daily_clock_sync", "03:30"))
+        self.repair_retry_sec: float = float(cfg.get("repair_retry_sec", 20 * 60))
+        self.repair_max_attempts: int = int(cfg.get("repair_max_attempts", 3))
+        self.write_queue: "collections.deque" = collections.deque()
+        self.next_write_at: float = 0.0
+        self.write_in_flight: Optional[dict] = None  # {"cmd", "label", "deadline", "tries"}
+        self.write_ack_timeout_sec: float = float(cfg.get("write_ack_timeout_sec", 30.0))
+        self.repair: Dict[str, dict] = {k: {"attempts": 0, "last": 0.0, "reason": None} for k in ("clock", "curfew")}
+        self.settings_problems: Dict[str, str] = {}
 
         self._state_lock = threading.RLock()
         self.state = self._load_state()
@@ -292,6 +311,35 @@ class SureFlapBridge:
                 "icon": "mdi:door-closed-lock",
                 "device": dev, **avail,
             }),
+            (f"{dp}/binary_sensor/sureflap_settings_problem/config", {
+                "name": "Settings problem",
+                "unique_id": "sureflap_catflap_settings_problem",
+                "default_entity_id": "binary_sensor.catflap_settings_problem",
+                "state_topic": f"{p}/settings/state",
+                "json_attributes_topic": f"{p}/settings/attrs",
+                "device_class": "problem",
+                "entity_category": "diagnostic",
+                "device": dev, **avail,
+            }),
+            (f"{dp}/sensor/sureflap_clock_offset/config", {
+                "name": "Clock offset",
+                "unique_id": "sureflap_catflap_clock_offset",
+                "default_entity_id": "sensor.catflap_clock_offset",
+                "state_topic": f"{p}/clock_offset/state",
+                "unit_of_measurement": "min",
+                "icon": "mdi:clock-alert-outline",
+                "entity_category": "diagnostic",
+                "device": dev, **avail,
+            }),
+            (f"{dp}/button/sureflap_resync/config", {
+                "name": "Resync clock & curfew",
+                "unique_id": "sureflap_catflap_resync",
+                "default_entity_id": "button.catflap_resync",
+                "command_topic": f"{p}/resync",
+                "icon": "mdi:clock-check-outline",
+                "entity_category": "config",
+                "device": dev, **avail,
+            }),
         ]
         for pet in self.pets.values():
             pl = _slug(pet)
@@ -381,6 +429,7 @@ class SureFlapBridge:
             c.publish(f"{self.mqtt_prefix}/status", "online", qos=1, retain=True)
             c.subscribe(f"{self.mqtt_prefix}/lock_mode/set", qos=1)
             c.subscribe(f"{self.mqtt_prefix}/pet/+/flip", qos=1)
+            c.subscribe(f"{self.mqtt_prefix}/resync", qos=1)
             c.subscribe(f"{self.mqtt_discovery_prefix}/status", qos=1)
             self._publish_mqtt_discovery()
             self.push_all_ha()
@@ -391,6 +440,9 @@ class SureFlapBridge:
             if topic == f"{self.mqtt_prefix}/lock_mode/set":
                 self.log(f"MQTT lock_mode/set -> {payload}")
                 self._set_lock_from_ha(payload)
+            elif topic == f"{self.mqtt_prefix}/resync":
+                self.log("MQTT resync requested")
+                self.resync_settings("requested from Home Assistant", force=True)
             elif topic.startswith(f"{self.mqtt_prefix}/pet/") and topic.endswith("/flip"):
                 pl = topic.split("/")[-2].lower()
                 for pet in self.pets.values():
@@ -482,6 +534,7 @@ class SureFlapBridge:
         self.ha_post("/api/states/sensor.catflap_curfew", {"state": curfew_state, "attributes": curfew_attrs})
         self.push_lock_sensor()
         self.push_battery_sensor()
+        self.push_settings_sensor()
         ev = self.state.get("last_event")
         if ev:
             ev_str = self._fmt_event(ev["pet"], ev["direction"], ev.get("time"))
@@ -553,6 +606,211 @@ class SureFlapBridge:
             elif ts != self.last_flip_ts[eid] and ts not in ("unknown", "unavailable"):
                 self.last_flip_ts[eid] = ts
                 self._flip_pet(pet)
+
+    # ---- Settings watchdog: flap clock + onboard curfew ----
+
+    @staticmethod
+    def _offset_min(flap_hhmm: str, host_hhmm: str) -> int:
+        """Signed flap-minus-host difference in minutes, wrapped into [-720, 720)."""
+        fh, fm = int(flap_hhmm[:2]), int(flap_hhmm[3:5])
+        hh, hm = int(host_hhmm[:2]), int(host_hhmm[3:5])
+        d = (fh * 60 + fm) - (hh * 60 + hm)
+        return (d + 720) % 1440 - 720
+
+    def _can_write(self) -> bool:
+        if not self.esp_ip:
+            return False
+        if self.allow_unverified_key:
+            return True
+        return bool(self.active_hdr and self.key_verified.get(self.active_hdr))
+
+    def _queue_clock_sync(self) -> None:
+        if not any(c in ("@clock_hour", "@clock_min") for c, _ in self.write_queue):
+            self.write_queue.append(("@clock_hour", "clock hour"))
+            self.write_queue.append(("@clock_min", "clock minute"))
+
+    def _queue_curfew_program(self) -> None:
+        lh, lm = (int(x) for x in self.fallback_lock.split(":"))
+        uh, um = (int(x) for x in self.fallback_unlock.split(":"))
+        for cmd, label in ((f"writereg 520 {lh}", "curfew lock hour"), (f"writereg 521 {lm}", "curfew lock minute"),
+                           (f"writereg 522 {uh}", "curfew unlock hour"), (f"writereg 523 {um}", "curfew unlock minute"),
+                           ("writereg 519 2", "curfew on")):
+            if (cmd, label) not in self.write_queue:
+                self.write_queue.append((cmd, label))
+
+    def encode_writereg(self, reg: int, val: int, op: int = 0x02) -> Optional[str]:
+        """Build the encrypted 12-byte Write Register frame (same layout as a lock command).
+
+        Sent with the ESP32's generic `txraw`, so it works on firmware without a `writereg`
+        command. Byte 1 (sequence) is left 0x00 for the ESP32 to stamp at transmit time.
+        """
+        hdr = self.active_hdr
+        k = self.sessions.get(hdr or "", {})
+        c12 = self.chk12.get(hdr or "")
+        if c12 is None or not all(i in k for i in range(4, 11)):
+            return None
+        p = bytearray(12)
+        p[0] = 0x01
+        p[2:4] = bytes.fromhex(hdr)
+        for i, v in {4: 10, 5: op, 6: reg >> 8, 7: reg & 0xFF, 8: 0x00, 9: 1, 10: val & 0xFF}.items():
+            p[i] = v ^ k[i]
+        x = c12
+        for i in range(4, 11):
+            x ^= p[i]
+        p[11] = x  # keeps XOR(p[4..11]) == chk12, which the flap checks
+        return p.hex()
+
+    def pump_writes(self, now: Optional[float] = None) -> None:
+        """Send queued register writes one at a time; the next goes only after the flap acks.
+
+        The ESP32 has a single command slot, so firing writes on a timer lets a later one
+        overwrite an earlier one that hasn't been delivered yet.
+        """
+        now = time.time() if now is None else now
+        self._last_pump = now
+        w = self.write_in_flight
+        if w:
+            if now < w["deadline"]:
+                return
+            if w["tries"] >= 3:
+                self.log(f"SETTINGS: no ack for {w['label']} after 3 tries; giving up on it")
+                self.write_in_flight = None
+            else:
+                w["tries"] += 1
+                w["deadline"] = now + self.write_ack_timeout_sec
+                self.log(f"SETTINGS: no ack for {w['label']}, resending")
+                self.send_esp(w["cmd"])
+                return
+        if not self.write_queue or now < self.next_write_at or self.pending_cmd_target:
+            return
+        reg_val, label = self.write_queue[0]
+        if reg_val.startswith("@clock"):
+            lt = time.localtime(now)
+            if reg_val == "@clock_hour" and lt.tm_min >= 59:
+                return  # hour would roll over between the hour and minute writes; wait a minute
+            reg, val = (34, lt.tm_hour) if reg_val == "@clock_hour" else (35, lt.tm_min)
+        else:
+            reg, val = (int(x) for x in reg_val.split()[1:3])
+        frame = self.encode_writereg(reg, val)
+        if frame is None:
+            return
+        self.write_queue.popleft()
+        cmd = f"txraw {frame} 3"
+        self.write_in_flight = {"cmd": cmd, "label": f"{label} (reg {reg} = {val})",
+                                "deadline": now + self.write_ack_timeout_sec, "tries": 1}
+        self.send_esp(cmd)
+
+    def _write_acked(self) -> bool:
+        if not self.write_in_flight:
+            return False
+        self.log(f"SETTINGS: flap acked {self.write_in_flight['label']}")
+        self.write_in_flight = None
+        self.next_write_at = getattr(self, "_last_pump", time.time()) + 1.0
+        return True
+
+    def _repair(self, kind: str, reason: str, force: bool = False) -> None:
+        """Queue a fix for `kind` ('clock' or 'curfew'), with retry spacing and a give-up alert."""
+        r = self.repair[kind]
+        now = time.time()
+        if not force and now - r["last"] < self.repair_retry_sec:
+            return
+        if not self._can_write():
+            self.log(f"SETTINGS: {kind} needs fixing ({reason}) but writes are not possible yet")
+            return
+        if not force and r["attempts"] >= self.repair_max_attempts:
+            if kind not in self.settings_problems:
+                self.settings_problems[kind] = reason
+                msg = (f"The cat flap's {kind} is still wrong after {r['attempts']} automatic fixes ({reason}). "
+                       f"Check the flap is in range of the hub, then press 'Resync clock & curfew'.")
+                self.log(f"SETTINGS PROBLEM: {msg}")
+                self._mqtt_pub("settings_failed", {"kind": kind, "reason": reason}, retain=False)
+                self.ha_post("/api/events/catflap_settings_failed", {"kind": kind, "reason": reason})
+                self.ha_post("/api/services/persistent_notification/create", {
+                    "title": "Cat flap settings didn't stick", "message": msg,
+                    "notification_id": f"catflap_settings_{kind}"})
+                self.push_settings_sensor()
+            return
+        r["attempts"] = 0 if force else r["attempts"] + 1
+        r["last"] = now
+        r["reason"] = reason
+        self.log(f"SETTINGS: fixing {kind} ({reason})")
+        if kind == "clock":
+            self._queue_clock_sync()
+        else:
+            self._queue_curfew_program()
+        self.push_settings_sensor()
+
+    def _settings_ok(self, kind: str) -> None:
+        r = self.repair[kind]
+        was_problem = self.settings_problems.pop(kind, None)
+        if r["attempts"] or was_problem:
+            self.log(f"SETTINGS: {kind} confirmed correct")
+            if was_problem:
+                self.ha_post("/api/services/persistent_notification/dismiss",
+                             {"notification_id": f"catflap_settings_{kind}"})
+        r["attempts"] = 0
+        r["reason"] = None
+        self.push_settings_sensor()
+
+    def resync_settings(self, reason: str, force: bool = False) -> None:
+        if self.keep_clock_synced:
+            self._repair("clock", reason, force=force)
+        if self.enforce_curfew:
+            self._repair("curfew", reason, force=force)
+
+    def check_curfew_schedule(self) -> None:
+        """Compare the schedule the flap last reported with the one we want."""
+        c = self.state.get("curfew")
+        if not self.enforce_curfew or not c:
+            return
+        want = (self.fallback_lock, self.fallback_unlock)
+        have = (c.get("lock_time"), c.get("unlock_time"))
+        if have != want:
+            self._repair("curfew", f"flap has {have[0]} -> {have[1]}, want {want[0]} -> {want[1]}")
+        elif self.state.get("lock_mode") == "Curfew" and c.get("state_code") != 2:
+            self._repair("curfew", f"flap curfew is {c.get('state')} while lock mode is Curfew")
+        else:
+            self._settings_ok("curfew")
+
+    def check_flap_clock(self, flap_hhmm: Optional[str], host_hhmm: str, tolerance: Optional[int] = None) -> None:
+        if not flap_hhmm or "?" in flap_hhmm:
+            return
+        off = self._offset_min(flap_hhmm, host_hhmm)
+        self.state["clock_offset_min"] = off
+        if not self.keep_clock_synced:
+            return
+        if abs(off) > (self.clock_tolerance_min if tolerance is None else tolerance):
+            self._repair("clock", f"flap clock {flap_hhmm} vs real {host_hhmm} ({off:+d} min)")
+        else:
+            self._settings_ok("clock")
+
+    def check_daily_clock_sync(self, now: Optional[float] = None) -> None:
+        if not self.keep_clock_synced or not self.daily_clock_sync:
+            return
+        lt = time.localtime(time.time() if now is None else now)
+        today = time.strftime("%Y-%m-%d", lt)
+        if time.strftime("%H:%M", lt) >= self.daily_clock_sync and self.state.get("last_daily_clock_sync") != today:
+            if not self._can_write():
+                return
+            self.state["last_daily_clock_sync"] = today
+            self._save_state()
+            self.log("SETTINGS: daily clock sync")
+            self._queue_clock_sync()
+
+    def push_settings_sensor(self) -> None:
+        problem = bool(self.settings_problems)
+        attrs = {
+            "problems": dict(self.settings_problems),
+            "clock_offset_min": self.state.get("clock_offset_min"),
+            "wanted_curfew": f"{self.fallback_lock} -> {self.fallback_unlock}" if self.enforce_curfew else None,
+            "flap_curfew": (lambda c: f"{c['lock_time']} -> {c['unlock_time']} ({c.get('state')})" if c else None)(self.state.get("curfew")),
+            "fixing": [k for k, r in self.repair.items() if r["attempts"]],
+            "queued_writes": len(self.write_queue) + (1 if self.write_in_flight else 0),
+        }
+        self._mqtt_pub("settings/state", "ON" if problem else "OFF", retain=True)
+        self._mqtt_pub("settings/attrs", attrs, retain=True)
+        if self.state.get("clock_offset_min") is not None:
+            self._mqtt_pub("clock_offset/state", self.state["clock_offset_min"], retain=True)
 
     # ---- Protocol decoding & keystream auto-learning ----
 
@@ -712,6 +970,8 @@ class SureFlapBridge:
                 self.push_key_to_esp(self.active_hdr)
             return
         if "txcmd-ack" in line:
+            if self._write_acked():
+                return
             self.cmd_status = "acked"
             self.push_lock_sensor()
             return
@@ -741,6 +1001,8 @@ class SureFlapBridge:
             mn = (b[12] ^ k[12]) if 12 in k else 99
             self.last24_time = f"{hr:02d}:{mn:02d}" if hr < 24 and mn < 60 else "??:??"
             self.last24_dir = (b[13] ^ k[13]) if 13 in k else None
+            if self.key_verified.get(hdr):
+                self.check_flap_clock(self.last24_time, t[:5], tolerance=max(15, self.clock_tolerance_min))
             return
 
         # 5s dedup per body (prune stale entries to bound memory)
@@ -777,8 +1039,15 @@ class SureFlapBridge:
             volts = round(2.1075 + adc * 0.0225, 2)
             pct = max(0, min(100, round((volts - 4.4) / 1.6 * 100)))
             clock = f"{hr:02d}:{mn:02d}" if hr < 24 and mn < 60 else None
+            prev_adc = (self.state.get("battery") or {}).get("adc")
             self.state["battery"] = {"volts": volts, "pct": pct, "adc": adc, "clock": clock, "time": t}
             self.log(f"BATTERY {volts:.2f}V ({pct}%, adc={adc}) clock={clock}")
+            if prev_adc is not None and adc - prev_adc >= 20:
+                # ~0.45 V jump: new batteries. The flap has just forgotten its clock and curfew.
+                self.log(f"SETTINGS: battery change detected (adc {prev_adc} -> {adc})")
+                self.resync_settings("battery change", force=True)
+            else:
+                self.check_flap_clock(clock, t[:5])
             if rlen == 5 and len(b) >= 16 and 13 in k:
                 code = b[13] ^ k[13]
                 if code in LOCK_MODES:
@@ -802,6 +1071,7 @@ class SureFlapBridge:
                 }
                 self._save_state()
                 self.log(f"CURFEW -> {self.state['curfew']['state']} ({fh:02d}:{fm:02d} -> {th:02d}:{tm:02d})")
+                self.check_curfew_schedule()
                 self.push_all_ha()
             return
 
@@ -1031,6 +1301,7 @@ code{{background:#0d1117;padding:2px 6px;border-radius:6px;font-size:12px;word-b
 
         last_poll = 0.0
         last_push = 0.0
+        self.check_curfew_schedule()  # e.g. restarted after the flap had already lost its curfew
         while True:
             rlist, _, _ = select.select([z_sock, s_sock], [], [], 0.5)
             for sock in rlist:
@@ -1046,12 +1317,14 @@ code{{background:#0d1117;padding:2px 6px;border-radius:6px;font-size:12px;word-b
                     self.pcap_fp.flush()
 
             now = time.time()
+            self.pump_writes(now)
             if now - last_poll >= self.ha_poll_sec:
                 last_poll = now
                 self.check_cmd_timeout()
                 self.poll_ha_lock()
             if now - last_push >= 300.0:
                 last_push = now
+                self.check_daily_clock_sync(now)
                 self.push_all_ha()
 
 
@@ -1087,6 +1360,10 @@ def _load_config(path: str) -> dict:
             cf["lock_time"] = os.environ["CURFEW_LOCK"]
         if os.environ.get("CURFEW_UNLOCK"):
             cf["unlock_time"] = os.environ["CURFEW_UNLOCK"]
+    if os.environ.get("ENFORCE_CURFEW"):
+        cfg["enforce_curfew"] = os.environ["ENFORCE_CURFEW"].lower() in ("1", "true", "yes")
+    if os.environ.get("KEEP_CLOCK_SYNCED"):
+        cfg["keep_clock_synced"] = os.environ["KEEP_CLOCK_SYNCED"].lower() in ("1", "true", "yes")
     if os.environ.get("MQTT_HOST"):
         mq = cfg.setdefault("mqtt", {})
         mq["enabled"] = True

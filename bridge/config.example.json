@@ -30,6 +30,10 @@
     "lock_time": "18:30",
     "unlock_time": "06:00"
   },
+  "enforce_curfew": false,
+  "keep_clock_synced": true,
+  "clock_tolerance_min": 5,
+  "daily_clock_sync": "03:30",
   "ota_enabled": true,
   "ota_port": 8000,
   "ota_dir": "/data/ota"
